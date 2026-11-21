@@ -1,0 +1,160 @@
+# Ketch
+
+A small FTP and SFTP client for Linux, written in C with GTK 3. Its only
+dependencies are GTK 3 and libssh2. FTP is implemented directly on sockets.
+
+![Ketch](docs/screenshot.png)
+
+## Build
+
+Debian/Ubuntu:
+
+    sudo apt install build-essential pkg-config libgtk-3-dev libssh2-1-dev
+    make
+    ./ketch
+
+Fedora: `sudo dnf install gcc make pkgconf-pkg-config gtk3-devel libssh2-devel`
+Arch: `sudo pacman -S base-devel gtk3 libssh2`
+
+`make NO_SFTP=1` builds an FTP-only binary with no libssh2 dependency.
+
+To get Ketch in your applications menu with its icon, install it:
+
+    sudo make install          # system-wide, in /usr/local
+    make install PREFIX=~/.local   # or just for you
+
+`make uninstall` (with the same `PREFIX`) removes it. On X11 the icon built into
+the program always shows. On Wayland the desktop can only find it through the
+installed `ketch.desktop` file, so a Ketch that isn't installed has no icon
+there. If it's missing right after installing, log out and back in.
+
+## Use
+
+Ketch starts on SFTP and port 22 (FTP and port 21 in a `NO_SFTP` build). Fill in
+the top bar and press Connect, or Enter in any of its text fields. Enter only
+connects; to disconnect, use the button. Typing `sftp://host` or `ftp://host`
+also picks the protocol and its default port.
+An empty FTP username logs in as `anonymous`.
+
+## Saved connections
+
+Connections... opens your list of hosts. New adds one, starting from whatever is
+in the top bar, and Edit changes one. Each host keeps its name, protocol, host or
+IP address, port, username and, for SFTP, an SSH key.
+
+Double-click a host, or select it and press Connect. Ketch connects straight away
+and asks only for what the login needs: the passphrase of an encrypted key, or a
+password if no key worked and the server takes passwords. Each is asked for once
+per connection, so transfers and reconnects don't ask again. Three wrong tries end
+the attempt, and Cancel stops it. Passwords and passphrases are never written to
+disk.
+
+The list is stored in `~/.config/ketch/connections.ini`, readable only by you.
+
+Queued items belong to the server they were added for. If you connect to a
+different one while items are waiting, the queue pauses until you press Resume
+or remove them.
+
+## SSH keys
+
+SFTP logs in with the same keys as your `ssh` command, so if `ssh user@host`
+works, leave the password empty and press Connect. A host saved with its own key
+uses that key and no other: from `ssh-agent` if it's loaded there, otherwise from
+the file. Without a saved key, Ketch tries, in order:
+
+1. Keys loaded in `ssh-agent` (through `SSH_AUTH_SOCK`)
+2. `IdentityFile` entries for the host in `~/.ssh/config`, or otherwise
+   `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa`
+3. A password, which you're asked for if the server accepts one
+
+If a key has a passphrase, Ketch asks for it once it knows the server accepts
+that key, and keeps it in memory only until you disconnect. It is never stored
+on disk. An empty username means the `User` from `~/.ssh/config`, or else your
+local username.
+
+From `~/.ssh/config`, Ketch reads only `Host`, `User`, `IdentityFile` and
+`IdentitiesOnly`. `Match` blocks and `Include` are ignored, and so are `HostName`
+and `Port`, so type the real host and port rather than an alias. With
+`IdentitiesOnly yes`, the agent is skipped entirely. Private keys that other
+users can read are ignored, as `ssh` does. Hardware-backed (`-sk`) key files
+aren't supported.
+
+| Action | How |
+|---|---|
+| Upload or download | Drag between the local and remote panels |
+| Transfer into a subfolder | Drop onto that folder's row |
+| Add to the queue | Drag from either panel onto the queue, or double-click a file |
+| Several files | Ctrl/Shift-click, then drag any selected row |
+| Whole folders | Drag the folder; its contents are queued recursively |
+| From your file manager | Drop files on the remote panel or the queue |
+| Menu | Right-click a panel for Upload/Download, Refresh and Delete |
+| Delete | Right-click a selection in either panel, then Delete... |
+| Change folder | Double-click, or type a path and press Enter |
+| Stop a transfer | Select it, then Remove / cancel selected (or Delete) |
+
+The queue handles one file at a time. Pause holds it, Retry failed re-queues
+failed and cancelled items, and queued items survive a disconnect and continue
+after you reconnect.
+
+## Behaviour worth knowing
+
+- **Plain FTP is unencrypted**, including your password. Use SFTP when you can.
+  FTPS is not supported.
+- **SFTP host keys**: the first connection shows the fingerprint for approval
+  and stores it in `~/.config/ketch/known_hosts`. If it later changes, Ketch
+  refuses to connect; delete the old line only if the change is legitimate.
+- **Host keys are Ketch's own**: `~/.ssh/known_hosts` is not read, so a server
+  you already trust in `ssh` is still shown for approval once.
+- **Passwords** are never saved or written to the log.
+- **Overwriting**: you are asked before replacing an item visible in the
+  destination panel. Files nested inside a dragged folder, or in a subfolder you
+  dropped on, are replaced without asking.
+- **Downloads** go to `name.part` and are renamed on success, so a failure never
+  damages an existing file. **Uploads** write directly, so a cancelled upload
+  leaves a partial file on the server.
+- Transfers don't resume from the middle of a file; a resumed item starts over.
+- Empty folders are not created on upload. Symlinked remote folders are skipped
+  during recursive downloads, and local symlinks during recursive uploads.
+- File names that aren't valid UTF-8 are not shown.
+- FTP uses passive mode and binary transfers only.
+- **Deleting is permanent**: nothing goes to a trash folder. You confirm first
+  and Enter means Cancel. Folders go with everything inside them, while a
+  symlink is removed as a link, so what it points to is never touched. If an item
+  can't be deleted, the rest still is, and you get a warning.
+- Queued transfers aren't changed by a delete: a pending upload of a deleted
+  local file fails, and an upload already running can recreate a deleted folder.
+
+## Layout
+
+    src/main.c     window, panels, queue, drag and drop, worker threads
+    src/connections.c  connection manager
+    src/ftp.c      FTP client
+    src/sftp.c     SFTP via libssh2, host key pinning
+    src/session.c  shared networking helpers
+    src/proto.h    interface both protocols implement
+    data/          desktop file and icons (run data/embed_icons.py after
+                   changing one, to update src/icon_data.h)
+    tests/         test servers (fixtures only, never expose them), protocol
+                   and key login tests, and an X11 input helper
+
+Each connection uses two sessions with their own threads, one for browsing and
+one for transfers, so the interface stays usable during a transfer.
+
+## Protocol tests
+
+    make proto_test
+    mkdir -p /tmp/ftproot/sub /tmp/work
+    head -c 20000000 /dev/urandom > /tmp/ftproot/big.bin
+    printf hello > "/tmp/ftproot/name with  spaces.txt"
+    echo in > /tmp/ftproot/sub/inner.txt
+    ln -s sub /tmp/ftproot/linkdir
+    python3 tests/ftp_server.py /tmp/ftproot 2121 &
+    ./proto_test ftp 2121 /tmp/ftproot /tmp/work
+
+For SFTP, run `tests/sftp_server.py /tmp/ftproot 2222 /tmp/hostkey` (it needs
+Python's `cryptography` package) and `./proto_test sftp 2222 /tmp/ftproot /tmp/work`.
+
+Key login scenarios (these also need libssh, for `tests/genkey.py`):
+
+    make key_test
+    python3 tests/key_test.py ./key_test /tmp/keywork

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f8fb3"/>
+      <stop offset="1" stop-color="#0b4a6f"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#sea)"/>
+  <!-- mainsail and the smaller mizzen sail that make a boat a ketch -->
+  <path d="M112 34 V166 H34 Q86 104 112 34 Z" fill="#ffffff"/>
+  <path d="M128 56 V166 H204 Q152 118 128 56 Z" fill="#d7eef6"/>
+  <!-- hull -->
+  <path d="M26 178 H230 L204 214 Q200 220 192 220 H66 Q58 220 54 214 Z" fill="#f4a93b"/>
+</svg>

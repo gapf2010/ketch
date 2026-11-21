@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ketch
+GenericName=FTP and SFTP Client
+Comment=Transfer files with FTP and SFTP servers
+Exec=ketch
+Icon=ketch
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=ftp;sftp;ssh;upload;download;
+StartupWMClass=ketch
