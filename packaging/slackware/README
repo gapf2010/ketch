@@ -1,0 +1,10 @@
+Ketch is a small FTP and SFTP client written in C with GTK 3. It shows
+local and remote files side by side, transfers files and whole folders by
+drag and drop, and keeps a queue of pending uploads and downloads.
+
+SFTP logins use the same keys as the ssh command, including ssh-agent and
+~/.ssh/config. Saved connections remember each host's settings, but
+passwords and passphrases are never stored.
+
+GTK 3 and libssh2 are part of a full Slackware 15.0 installation, so there
+are no extra requirements.

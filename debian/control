@@ -1,0 +1,25 @@
+Source: ketch
+Section: net
+Priority: optional
+Maintainer: gapf2010 <gapf2010@gmail.com>
+Build-Depends: debhelper-compat (= 13),
+               libgtk-3-dev,
+               libssh2-1-dev,
+               pkg-config
+Standards-Version: 4.6.2
+Homepage: https://github.com/gapf2010/ketch
+Vcs-Browser: https://github.com/gapf2010/ketch
+Vcs-Git: https://github.com/gapf2010/ketch.git
+Rules-Requires-Root: no
+
+Package: ketch
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Description: lightweight graphical FTP and SFTP client
+ Ketch is a small FTP and SFTP client written in C with GTK 3. It shows
+ local and remote files side by side, transfers files and whole folders
+ by drag and drop, and keeps a queue of pending uploads and downloads.
+ .
+ SFTP logins use the same keys as the ssh command, including ssh-agent
+ and ~/.ssh/config. Saved connections remember each host's settings,
+ but passwords and passphrases are never stored.

@@ -1,0 +1,19 @@
+# HOW TO EDIT THIS FILE:
+# The "handy ruler" below makes it easier to edit a package description.
+# Line up the first '|' above the ':' following the base package name, and
+# the '|' on the right side marks the last column you can put a character in.
+# You must make exactly 11 lines for the formatting to be correct.  It's also
+# customary to leave one space after the ':' except on otherwise blank lines.
+
+     |-----handy-ruler------------------------------------------------------|
+ketch: ketch (lightweight graphical FTP and SFTP client)
+ketch:
+ketch: Ketch is a small FTP and SFTP client written in C with GTK 3. It
+ketch: shows local and remote files side by side, transfers files and
+ketch: folders by drag and drop, and keeps a queue of pending transfers.
+ketch: SFTP logins use the same keys as the ssh command. Saved connections
+ketch: never store passwords or passphrases.
+ketch:
+ketch: Homepage: https://github.com/gapf2010/ketch
+ketch:
+ketch:

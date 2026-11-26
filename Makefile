@@ -4,6 +4,7 @@ CC      ?= cc
 CFLAGS  ?= -O2 -g
 CFLAGS  += -std=gnu11 -Wall -Wextra
 PREFIX  ?= /usr/local
+PKG_CONFIG ?= pkg-config
 
 PKGS    := gtk+-3.0
 SRC     := src/main.c src/connections.c src/session.c src/ftp.c
@@ -14,8 +15,8 @@ SRC     += src/sftp.c
 CFLAGS  += -DHAVE_SFTP
 endif
 
-CFLAGS  += $(shell pkg-config --cflags $(PKGS))
-LDLIBS  += $(shell pkg-config --libs $(PKGS))
+CFLAGS  += $(shell $(PKG_CONFIG) --cflags $(PKGS))
+LDLIBS  += $(shell $(PKG_CONFIG) --libs $(PKGS))
 OBJ     := $(SRC:.c=.o)
 ICON_SIZES := 16 24 32 48 64 128 256
 # Absolute, because ~/.local/bin isn't on every PATH. A shell may pass PREFIX
@@ -26,7 +27,7 @@ REFRESH  = update-desktop-database -q $(PREFIX)/share/applications 2>/dev/null; 
 	kbuildsycoca6 2>/dev/null || kbuildsycoca5 2>/dev/null; true
 
 ketch: $(OBJ)
-	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
 $(OBJ): src/proto.h
 src/main.o src/connections.o: src/connections.h

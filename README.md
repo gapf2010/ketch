@@ -18,6 +18,9 @@ Arch: `sudo pacman -S base-devel gtk3 libssh2`
 
 `make NO_SFTP=1` builds an FTP-only binary with no libssh2 dependency.
 
+Packaging files for Debian and Ubuntu, Fedora, Arch Linux and Slackware are
+included; see [packaging/README.md](packaging/README.md).
+
 To get Ketch in your applications menu with its icon, install it:
 
     sudo make install          # system-wide, in /usr/local
@@ -158,3 +161,7 @@ Key login scenarios (these also need libssh, for `tests/genkey.py`):
 
     make key_test
     python3 tests/key_test.py ./key_test /tmp/keywork
+
+## License
+
+MIT. See [LICENSE](LICENSE).
