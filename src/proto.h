@@ -64,6 +64,9 @@ typedef struct {
     /* remove_file also removes a symlink itself, never what it points to. */
     gboolean (*remove_file)(Session *s, const char *path, char **err);
     gboolean (*remove_dir)(Session *s, const char *path, char **err); /* empty */
+    /* Whether a regular file exists at path: 1 yes (size and mtime filled in,
+     * mtime 0 when unknown), 0 no, -1 can't tell. Links are followed. */
+    int (*stat)(Session *s, const char *path, guint64 *size, gint64 *mtime);
     gboolean (*ping)(Session *s);
     void (*close)(Session *s);
 } SessionOps;

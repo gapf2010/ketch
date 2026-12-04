@@ -1,6 +1,7 @@
 /* Exercises the FTP/SFTP backends without any GUI.
  * usage: proto_test ftp|sftp PORT SERVER_ROOT WORK_DIR */
 #include "../src/proto.h"
+#include <glib/gstdio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,12 +51,22 @@ int main(int c, char **v) {
     g_clear_pointer(&err, g_free);
     CHECK(!s->ops->download(s, "/missing", out, go, &done, &err)); CHECK(err != NULL); printf("  -> %s\n", err); g_clear_pointer(&err, g_free);
     CHECK(!s->ops->upload(s, "/nonexistent/x", "/x", go, &done, &err)); g_clear_pointer(&err, g_free);
+    char p1[512];
     CHECK(s->ops->ping(s));
     CHECK(!s->ops->download(s, "/big.bin", out, stop, NULL, &err)); CHECK(err && !strcmp(err, "Cancelled")); g_clear_pointer(&err, g_free);
     if (s->dead) { s->ops->close(s); s = session_open(&ci, nolog, &yes, &err); CHECK(s != NULL); }
     CHECK(s->ops->download(s, "/sub/inner.txt", out, go, &done, &err));
+    /* checking for an existing file */
+    { guint64 sz = 0; gint64 mt = 0; GStatBuf st;
+      g_snprintf(p1, sizeof p1, "%s/big.bin", root); g_stat(p1, &st);
+      CHECK(s->ops->stat(s, "/big.bin", &sz, &mt) == 1); CHECK(sz == 20000000); /* a listing may give only the date */
+      CHECK(mt / 60 == (gint64)st.st_mtime / 60 || llabs(mt - (gint64)st.st_mtime) < 86400);
+      CHECK(s->ops->stat(s, "/name with  spaces.txt", &sz, &mt) == 1 && sz == 5);
+      CHECK(s->ops->stat(s, "/missing.txt", &sz, &mt) == 0);
+      CHECK(s->ops->stat(s, "/nodir/missing.txt", &sz, &mt) == 0);
+      CHECK(s->ops->stat(s, "/sub", &sz, &mt) == 0); CHECK(!s->dead);
+      CHECK(s->ops->stat(s, "/sub/inner.txt", &sz, &mt) == 1 && sz == 3); }
     /* deleting */
-    char p1[512];
     CHECK(s->ops->remove_file(s, "/up/copy of big.bin", &err)); g_snprintf(p1, sizeof p1, "%s/up/copy of big.bin", root); CHECK(!g_file_test(p1, G_FILE_TEST_EXISTS));
     CHECK(s->ops->remove_dir(s, "/up", &err)); g_snprintf(p1, sizeof p1, "%s/up", root); CHECK(!g_file_test(p1, G_FILE_TEST_EXISTS));
     CHECK(!s->ops->remove_file(s, "/missing", &err)); CHECK(err != NULL); g_clear_pointer(&err, g_free); CHECK(!s->dead);

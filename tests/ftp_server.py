@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Tiny FTP server for testing Ketch. Never expose it: it is a test fixture.
-usage: ftp_server.py ROOT PORT [--no-mlsd] [--no-epsv] [--hostile] [--slow]
+usage: ftp_server.py ROOT PORT [--no-mlsd] [--no-epsv] [--hostile] [--slow] [--no-size]
 Login is test/secret. Deleting a file named protected.txt is always refused. --hostile adds path-traversal names to every listing."""
 import os, socket, sys, threading, time
 root = os.path.realpath(sys.argv[1]); port = int(sys.argv[2])
-NO_MLSD = '--no-mlsd' in sys.argv; NO_EPSV = '--no-epsv' in sys.argv; HOSTILE = '--hostile' in sys.argv; SLOW = '--slow' in sys.argv
+NO_MLSD = '--no-mlsd' in sys.argv; NO_EPSV = '--no-epsv' in sys.argv; HOSTILE = '--hostile' in sys.argv; SLOW = '--slow' in sys.argv; NO_SIZE = '--no-size' in sys.argv
 
 class C(threading.Thread):
     def __init__(s, c): super().__init__(daemon=True); s.c = c; s.r = c.makefile('rb'); s.cwd = '/'; s.auth = False; s.pasv = None
@@ -74,6 +74,11 @@ class C(threading.Thread):
             if os.path.isdir(f) and not os.path.islink(f): s.say('550 Is a directory'); return
             os.remove(f); s.say('250 Deleted')
         elif v == 'RMD': os.rmdir(s.fs(a)[1]); s.say('250 Removed')
+        elif v in ('SIZE', 'MDTM') and not NO_SIZE:
+            f = s.fs(a)[1]
+            if not os.path.isfile(f): s.say('550 Not a plain file'); return
+            st = os.stat(f)
+            s.say('213 %d' % st.st_size if v == 'SIZE' else '213 ' + time.strftime('%Y%m%d%H%M%S', time.gmtime(st.st_mtime)))
         elif v == 'MKD': os.mkdir(s.fs(a)[1]); s.say('257 Created')
         elif v == 'QUIT': s.say('221 Bye')
         else: s.say('502 Not implemented')

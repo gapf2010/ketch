@@ -11,7 +11,17 @@
 
 #define MAX_DEPTH 64
 
-typedef enum { ST_PENDING, ST_ACTIVE, ST_DONE, ST_FAILED, ST_CANCELLED } State;
+typedef enum {
+    ST_PENDING, ST_ACTIVE, ST_DONE, ST_FAILED, ST_CANCELLED, ST_SKIPPED
+} State;
+
+/* Answers to "this file already exists" */
+typedef enum {
+    OW_OVERWRITE, OW_SKIP,            /* this file only */
+    OW_OVERWRITE_ALL, OW_SKIP_ALL,    /* the rest of the queue too */
+    OW_NEWER_ALL                      /* the rest of the queue: only files
+                                         older than the one being copied */
+} Overwrite;
 
 typedef struct {
     gboolean upload;
@@ -47,7 +57,7 @@ typedef struct {
     GPtrArray *entries;
     QItem *item;
     guint64 done;
-    gboolean upload, ok, conn_failed;
+    gboolean upload, ok, conn_failed, skipped;
     char *local, *remote;
     guint64 size;
 } Msg;
@@ -62,6 +72,12 @@ typedef struct {
                                 const char *fingerprint);
     /* Returns a g_malloc'd secret, or NULL when the user cancels. */
     char *(*ask_secret)(const char *title, const char *text);
+    /* The destination of q exists. old_* describe it, new_* the file being
+     * copied; an mtime of 0 is unknown. Called only when no earlier "all"
+     * answer decides. A closed dialog should mean OW_SKIP. */
+    Overwrite (*ask_overwrite)(const QItem *q, guint64 old_size,
+                               gint64 old_mtime, guint64 new_size,
+                               gint64 new_mtime);
 } EngineUI;
 
 gboolean engine_init(const EngineUI *ui);
@@ -83,6 +99,10 @@ void engine_delete_remote(Conn *c, GPtrArray *items);     /* M_DELETED */
 void engine_delete_local(GPtrArray *items);               /* M_DELETED */
 /* Starts one transfer; M_PROGRESS and then M_FINISHED follow. One at a time. */
 void engine_transfer(Conn *c, QItem *q);
+
+/* Forgets an "all" answer to the overwrite question. Call it when the queue
+ * has emptied, so that the next batch of copies asks again. */
+void engine_reset_overwrite(void);
 
 /* Helpers */
 void log_post(const char *msg, void *ud);    /* any thread */

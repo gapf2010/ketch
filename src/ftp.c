@@ -26,6 +26,7 @@ typedef struct {
     size_t rlen, rpos;
     gboolean has_mlsd;
     gboolean no_epsv;
+    gboolean no_size;         /* server lacks SIZE: look in listings instead */
     char *last_reply;
 } Ftp;
 
@@ -702,6 +703,71 @@ static gboolean ftp_remove_dir(Session *s, const char *path, char **err)
     return simple_command(s, "RMD", path, err);
 }
 
+/* "213 20261204083000" (RFC 3659 MDTM, always UTC), or 0 */
+static gint64 ftp_mdtm(Ftp *f, const char *path)
+{
+    int y, mo, d, h, mi, sec;
+    int code = command(f, "MDTM", path, NULL);
+
+    if (code == 213 && f->last_reply &&
+        sscanf(f->last_reply + 4, "%4d%2d%2d%2d%2d%2d", &y, &mo, &d, &h, &mi,
+               &sec) == 6)
+        return utc_time(y, mo, d, h, mi, sec);
+    return 0;
+}
+
+static int ftp_stat(Session *s, const char *path, guint64 *size, gint64 *mtime)
+{
+    Ftp *f = (Ftp *)s;
+    char *dir, *base;
+    GPtrArray *list;
+    int found = 0;
+
+    *size = 0;
+    *mtime = 0;
+    if (!f->no_size) {
+        int code = command(f, "SIZE", path, NULL);
+
+        if (code == 0 || code == -1)
+            return -1;
+        if (code == 213 && f->last_reply) {
+            *size = g_ascii_strtoull(f->last_reply + 4, NULL, 10);
+            *mtime = ftp_mdtm(f, path);
+            return s->dead ? -1 : 1;
+        }
+        /* 550 means no such file (or a folder) on servers that know SIZE */
+        if (code == 550)
+            return 0;
+        f->no_size = TRUE;
+    }
+
+    /* No SIZE: look for the name in its folder's listing. */
+    dir = g_path_get_dirname(path);
+    base = g_path_get_basename(path);
+    {
+        char *err = NULL;
+        list = ftp_list(s, dir, &err);
+        g_free(err);
+    }
+    if (!list) {
+        found = s->dead ? -1 : 0;   /* a missing folder holds no file */
+    } else {
+        for (guint i = 0; i < list->len; i++) {
+            Entry *e = list->pdata[i];
+            if (!e->is_dir && !strcmp(e->name, base)) {
+                *size = e->size;
+                *mtime = e->mtime;
+                found = 1;
+                break;
+            }
+        }
+        g_ptr_array_unref(list);
+    }
+    g_free(dir);
+    g_free(base);
+    return found;
+}
+
 static gboolean ftp_ping(Session *s)
 {
     int code = command((Ftp *)s, "NOOP", NULL, NULL);
@@ -723,7 +789,7 @@ static void ftp_close(Session *s)
 
 static const SessionOps ftp_ops = {
     ftp_list, ftp_download, ftp_upload, ftp_make_dir, ftp_remove_file,
-    ftp_remove_dir, ftp_ping, ftp_close
+    ftp_remove_dir, ftp_stat, ftp_ping, ftp_close
 };
 
 /* "257 "/some ""quoted"" dir" is current directory" */

@@ -100,6 +100,7 @@ static const char *state_text(const QItem *q)
     case ST_DONE:      return "Done";
     case ST_FAILED:    return "Failed";
     case ST_CANCELLED: return "Cancelled";
+    case ST_SKIPPED:   return "Skipped";
     }
     return "";
 }
@@ -185,6 +186,7 @@ static void queue_pump(void)
         return;
     q = g_queue_pop_head(&app.pending);
     if (!q) {
+        engine_reset_overwrite();   /* the next batch asks again */
         if (app.dirty_local) {
             panel_load_local(app.local.cwd);
             app.dirty_local = FALSE;
@@ -215,6 +217,9 @@ static void item_finished(Msg *m)
         q->state = ST_PENDING;
         g_queue_push_head(&app.pending, q);
         item_show(q, 0);
+    } else if (m->skipped) {
+        q->state = ST_SKIPPED;
+        item_show(q, -1);
     } else if (m->ok) {
         q->state = ST_DONE;
         if (q->upload)
@@ -353,6 +358,67 @@ static gboolean ui_confirm_hostkey(const char *host, int port,
     ok = gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_YES;
     gtk_widget_destroy(d);
     return ok;
+}
+
+/* "15 KB, 2026-12-04 08:30" for the overwrite question */
+static char *file_facts(guint64 size, gint64 mtime)
+{
+    char *sz = g_format_size(size), *out;
+    char date[32] = "date unknown";
+    time_t tt = (time_t)mtime;
+    struct tm tm;
+
+    if (mtime && localtime_r(&tt, &tm))
+        strftime(date, sizeof date, "%Y-%m-%d %H:%M", &tm);
+    out = g_strdup_printf("%s, %s", sz, date);
+    g_free(sz);
+    return out;
+}
+
+/* The facts the overwrite question shows. */
+static char *overwrite_text(const QItem *q, guint64 old_size, gint64 old_mtime,
+                            guint64 new_size, gint64 new_mtime)
+{
+    char *old = file_facts(old_size, old_mtime);
+    char *new = file_facts(new_size, new_mtime);
+    const char *cmp = !old_mtime || !new_mtime ? ""
+                      : new_mtime > old_mtime  ? " (newer)"
+                      : new_mtime < old_mtime  ? " (older)"
+                                               : " (same date)";
+    char *text = g_strdup_printf("%s\nalready exists %s.\n\n"
+                                 "Existing:  %s\nCopying:   %s%s",
+                                 q->upload ? q->remote : q->local,
+                                 q->upload ? "on the server" : "on this computer",
+                                 old, new, cmp);
+    g_free(old);
+    g_free(new);
+    return text;
+}
+
+static Overwrite ui_ask_overwrite(const QItem *q, guint64 old_size,
+                                  gint64 old_mtime, guint64 new_size,
+                                  gint64 new_mtime)
+{
+    char *text = overwrite_text(q, old_size, old_mtime, new_size, new_mtime);
+    GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(app.window),
+        GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+        "Replace the existing file?");
+    int r;
+
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d),
+        "%s\n\nThe \"all\" choices apply to the rest of the queue. "
+        "\"Overwrite all if newer\" replaces only files older than the one "
+        "being copied.", text);
+    g_free(text);
+    gtk_dialog_add_button(GTK_DIALOG(d), "Skip _all", OW_SKIP_ALL);
+    gtk_dialog_add_button(GTK_DIALOG(d), "Overwrite all if _newer", OW_NEWER_ALL);
+    gtk_dialog_add_button(GTK_DIALOG(d), "Overwrite a_ll", OW_OVERWRITE_ALL);
+    gtk_dialog_add_button(GTK_DIALOG(d), "_Skip", OW_SKIP);
+    gtk_dialog_add_button(GTK_DIALOG(d), "_Overwrite", OW_OVERWRITE);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), OW_SKIP);
+    r = gtk_dialog_run(GTK_DIALOG(d));
+    gtk_widget_destroy(d);
+    return r >= OW_OVERWRITE && r <= OW_NEWER_ALL ? (Overwrite)r : OW_SKIP;
 }
 
 static char *ui_ask_secret(const char *title, const char *text)
@@ -634,41 +700,6 @@ static void panel_refresh(Panel *p)
         panel_navigate(p, p->cwd);
 }
 
-static gboolean panel_has_name(Panel *p, const char *name)
-{
-    GtkTreeModel *m = GTK_TREE_MODEL(p->store);
-    GtkTreeIter it;
-    gboolean more = gtk_tree_model_get_iter_first(m, &it);
-
-    while (more) {
-        char *n;
-        gboolean same;
-        gtk_tree_model_get(m, &it, F_NAME, &n, -1);
-        same = !g_strcmp0(n, name);
-        g_free(n);
-        if (same)
-            return TRUE;
-        more = gtk_tree_model_iter_next(m, &it);
-    }
-    return FALSE;
-}
-
-static gboolean confirm_overwrite(guint count, const char *first)
-{
-    GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(app.window),
-        GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_OK_CANCEL,
-        "Overwrite existing items?");
-    gboolean ok;
-
-    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d),
-        count == 1 ? "\"%s\" already exists at the destination."
-                   : "\"%s\" and others already exist at the destination.",
-        first);
-    ok = gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK;
-    gtk_widget_destroy(d);
-    return ok;
-}
-
 static void enqueue_path(gboolean upload, const char *src, const char *dst,
                          gboolean is_dir, guint64 size)
 {
@@ -689,9 +720,6 @@ static void enqueue_selection(Panel *src, const char *dst_dir)
     GtkTreeModel *model = GTK_TREE_MODEL(src->store);
     GList *rows, *l;
     GPtrArray *picked;
-    gboolean same_dir;
-    guint conflicts = 0;
-    const char *first = NULL;
 
     if (!app.connected) {
         log_line("Connect to a server first.");
@@ -701,7 +729,6 @@ static void enqueue_selection(Panel *src, const char *dst_dir)
         return;
     if (!dst_dir)
         dst_dir = dst->cwd;
-    same_dir = !strcmp(dst_dir, dst->cwd);
 
     rows = gtk_tree_selection_get_selected_rows(sel, NULL);
     picked = g_ptr_array_new_with_free_func(entry_free);
@@ -715,28 +742,23 @@ static void enqueue_selection(Panel *src, const char *dst_dir)
             continue;
         gtk_tree_model_get(model, &it, F_NAME, &name, F_IS_DIR, &is_dir,
                            F_BYTES, &size, -1);
-        if (strcmp(name, "..")) {
+        if (strcmp(name, ".."))
             g_ptr_array_add(picked, entry_new(name, size, 0, is_dir, FALSE));
-            if (same_dir && panel_has_name(dst, name)) {
-                if (!conflicts++)
-                    first = ((Entry *)picked->pdata[picked->len - 1])->name;
-            }
-        }
         g_free(name);
     }
     g_list_free_full(rows, (GDestroyNotify)gtk_tree_path_free);
 
-    if (conflicts == 0 || confirm_overwrite(conflicts, first)) {
-        for (guint i = 0; i < picked->len; i++) {
-            Entry *e = picked->pdata[i];
-            char *s = path_join(src->cwd, e->name);
-            char *d = path_join(dst_dir, e->name);
-            enqueue_path(!src->remote, s, d, e->is_dir, e->size);
-            g_free(s);
-            g_free(d);
-        }
-        queue_pump();
+    /* Existing files are dealt with one by one as they are reached: see
+     * ui_ask_overwrite(). */
+    for (guint i = 0; i < picked->len; i++) {
+        Entry *e = picked->pdata[i];
+        char *s = path_join(src->cwd, e->name);
+        char *d = path_join(dst_dir, e->name);
+        enqueue_path(!src->remote, s, d, e->is_dir, e->size);
+        g_free(s);
+        g_free(d);
     }
+    queue_pump();
     g_ptr_array_unref(picked);
 }
 
@@ -1200,7 +1222,7 @@ static void on_queue_clear(GtkButton *b, gpointer ud)
     while (more) {
         QItem *q;
         gtk_tree_model_get(m, &it, Q_ITEM, &q, -1);
-        if (q->state == ST_DONE) {
+        if (q->state == ST_DONE || q->state == ST_SKIPPED) {
             more = gtk_list_store_remove(app.queue, &it);
             item_free(q);
         } else {
@@ -1488,7 +1510,8 @@ static void set_icon(void)
 int main(int argc, char **argv)
 {
     static const EngineUI ui = {
-        on_message, log_line, ui_confirm_hostkey, ui_ask_secret
+        on_message, log_line, ui_confirm_hostkey, ui_ask_secret,
+        ui_ask_overwrite
     };
 
     /* Before gtk_init: desktops match this to ketch.desktop for the taskbar. */

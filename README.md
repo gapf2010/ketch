@@ -67,7 +67,7 @@ for the full list of keys. The main ones:
 | Tab, Left, Right | move between the local panel, the remote panel and the queue |
 | Enter, Backspace | open a folder, go up one |
 | Space or Insert | mark a file or folder (`*` marks everything) |
-| F5 or `c` | copy the marked items, or the one under the cursor, to the folder shown in the other panel |
+| F5 or `c` | copy the marked items, or the one under the cursor, to the folder shown in the other panel; existing files are asked about one by one |
 | F8, `d` or Delete | delete (asks first); in the queue, remove or stop an item |
 | F2 or `o` | connect by typing an address |
 | F3 or `h` | saved hosts: connect, add, edit and delete |
@@ -152,9 +152,25 @@ after you reconnect.
 - **Host keys are Ketch's own**: `~/.ssh/known_hosts` is not read, so a server
   you already trust in `ssh` is still shown for approval once.
 - **Passwords** are never saved or written to the log.
-- **Overwriting**: you are asked before replacing an item visible in the
-  destination panel. Files nested inside a dragged folder, or in a subfolder you
-  dropped on, are replaced without asking.
+- **Existing files**: just before each file is copied, Ketch checks whether it
+  already exists at the destination, including files inside copied folders. If
+  it does, you see both files' sizes and dates and choose:
+
+  | Choice | Does |
+  |---|---|
+  | Overwrite | replace this file |
+  | Skip | keep the existing file; the item shows as Skipped |
+  | Overwrite all | replace every existing file in the rest of the queue |
+  | Skip all | keep every existing file in the rest of the queue |
+  | Overwrite all if newer | for the rest of the queue, replace only files older than the one being copied |
+
+  Closing the question, Esc or Enter means Skip. An "all" answer lasts until the
+  queue empties; the next copy asks again. While a question waits, that
+  connection's transfers wait too, but browsing keeps working.
+- **Dates for "if newer"**: a copied file gets the time it was copied, not the
+  original's date. FTP servers without the `MDTM` command and without `MLSD`
+  may only give a date without a time for older files; when Ketch can't
+  compare two dates, it asks instead of guessing.
 - **Downloads** go to `name.part` and are renamed on success, so a failure never
   damages an existing file. **Uploads** write directly, so a cancelled upload
   leaves a partial file on the server.

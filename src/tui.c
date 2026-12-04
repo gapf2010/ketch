@@ -662,6 +662,67 @@ static gboolean ui_confirm_hostkey(const char *host, int port,
     return ok;
 }
 
+/* "15 KB, 2026-12-04 08:30" for the overwrite question */
+static char *file_facts(guint64 size, gint64 mtime)
+{
+    char *sz = g_format_size(size), *out;
+    char date[32] = "date unknown";
+    time_t tt = (time_t)mtime;
+    struct tm tm;
+
+    if (mtime && localtime_r(&tt, &tm))
+        strftime(date, sizeof date, "%Y-%m-%d %H:%M", &tm);
+    out = g_strdup_printf("%s, %s", sz, date);
+    g_free(sz);
+    return out;
+}
+
+/* The facts the overwrite question shows. */
+static char *overwrite_text(const QItem *q, guint64 old_size, gint64 old_mtime,
+                            guint64 new_size, gint64 new_mtime)
+{
+    char *old = file_facts(old_size, old_mtime);
+    char *new = file_facts(new_size, new_mtime);
+    const char *cmp = !old_mtime || !new_mtime ? ""
+                      : new_mtime > old_mtime  ? " (newer)"
+                      : new_mtime < old_mtime  ? " (older)"
+                                               : " (same date)";
+    char *text = g_strdup_printf("%s\nalready exists %s.\n\n"
+                                 "Existing:  %s\nCopying:   %s%s",
+                                 q->upload ? q->remote : q->local,
+                                 q->upload ? "on the server" : "on this computer",
+                                 old, new, cmp);
+    g_free(old);
+    g_free(new);
+    return text;
+}
+
+static Overwrite ui_ask_overwrite(const QItem *q, guint64 old_size,
+                                  gint64 old_mtime, guint64 new_size,
+                                  gint64 new_mtime)
+{
+    char *facts = overwrite_text(q, old_size, old_mtime, new_size, new_mtime);
+    char *text = g_strdup_printf(
+        "%s\n\n"
+        "  o  overwrite this file          s  skip this file\n"
+        "  a  overwrite all                k  skip all\n"
+        "  n  overwrite all if newer: replace only older files\n\n"
+        "The \"all\" choices apply to the rest of the queue.", facts);
+    int k = ask_keys("Replace the existing file?", text, "Enter or Esc: skip",
+                     "osakn");
+
+    g_free(facts);
+    g_free(text);
+    draw();
+    switch (k) {
+    case 'o': return OW_OVERWRITE;
+    case 'a': return OW_OVERWRITE_ALL;
+    case 'k': return OW_SKIP_ALL;
+    case 'n': return OW_NEWER_ALL;
+    default:  return OW_SKIP;
+    }
+}
+
 static char *ui_ask_secret(const char *title, const char *text)
 {
     char *secret = input_box(title, text, "", TRUE);
@@ -779,14 +840,6 @@ static void panel_refresh(Panel *p)
         panel_navigate(p, p->cwd);
 }
 
-static gboolean panel_has_name(Panel *p, const char *name)
-{
-    for (guint i = 0; p->entries && i < p->entries->len; i++)
-        if (!strcmp(((Entry *)p->entries->pdata[i])->name, name))
-            return TRUE;
-    return FALSE;
-}
-
 /* The marked entries, or the one under the cursor when none is marked, as
  * Entries named by full path. Never "..". */
 static GPtrArray *panel_selected(Panel *p)
@@ -828,6 +881,7 @@ static const char *state_text(const QItem *q)
     case ST_DONE:      return "Done";
     case ST_FAILED:    return "Failed";
     case ST_CANCELLED: return "Cancelled";
+    case ST_SKIPPED:   return "Skipped";
     }
     return "";
 }
@@ -868,6 +922,7 @@ static void queue_pump(void)
         return;
     q = g_queue_pop_head(&t.pending);
     if (!q) {
+        engine_reset_overwrite();   /* the next batch asks again */
         if (t.dirty_local) {
             panel_load_local(t.local.cwd);
             t.dirty_local = FALSE;
@@ -897,6 +952,8 @@ static void item_finished(Msg *m)
         q->state = ST_PENDING;
         q->pct = 0;
         g_queue_push_head(&t.pending, q);
+    } else if (m->skipped) {
+        q->state = ST_SKIPPED;
     } else if (m->ok) {
         q->state = ST_DONE;
         q->pct = 100;
@@ -935,7 +992,7 @@ static void queue_clear_done(void)
 {
     for (guint i = t.queue->len; i-- > 0;) {
         QItem *q = t.queue->pdata[i];
-        if (q->state == ST_DONE)
+        if (q->state == ST_DONE || q->state == ST_SKIPPED)
             item_remove(q);
     }
 }
@@ -1393,8 +1450,6 @@ static void copy_selection(void)
     Panel *src = t.focus == FOCUS_REMOTE ? &t.remote : &t.local;
     Panel *dst = src->remote ? &t.local : &t.remote;
     GPtrArray *items;
-    guint conflicts = 0;
-    char *first = NULL;
 
     if (t.focus == FOCUS_QUEUE)
         return;
@@ -1409,25 +1464,8 @@ static void copy_selection(void)
         g_ptr_array_unref(items);
         return;
     }
-    for (guint i = 0; i < items->len; i++) {
-        char *base = g_path_get_basename(((Entry *)items->pdata[i])->name);
-        if (panel_has_name(dst, base) && !conflicts++)
-            first = g_strdup(base);
-        g_free(base);
-    }
-    if (conflicts) {
-        char *q = g_strdup_printf(conflicts == 1
-            ? "\"%s\" already exists at the destination. Overwrite it?"
-            : "\"%s\" and others already exist at the destination. "
-              "Overwrite them?", first);
-        gboolean ok = confirm("Overwrite?", q, FALSE);
-        g_free(q);
-        g_free(first);
-        if (!ok) {
-            g_ptr_array_unref(items);
-            return;
-        }
-    }
+    /* Existing files are dealt with one by one as they are reached: see
+     * ui_ask_overwrite(). */
     for (guint i = 0; i < items->len; i++) {
         Entry *e = items->pdata[i];
         char *base = g_path_get_basename(e->name);
@@ -2119,7 +2157,8 @@ static gboolean connect_arg(const char *arg)
 int main(int argc, char **argv)
 {
     static const EngineUI ui = {
-        on_message, log_line, ui_confirm_hostkey, ui_ask_secret
+        on_message, log_line, ui_confirm_hostkey, ui_ask_secret,
+        ui_ask_overwrite
     };
     const char *arg = NULL;
     char *cwd;

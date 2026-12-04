@@ -844,6 +844,31 @@ static gboolean sftp_remove_dir(Session *s, const char *path, char **err)
     return FALSE;
 }
 
+static int sftp_stat(Session *s, const char *path, guint64 *size,
+                     gint64 *mtime)
+{
+    Sftp *f = (Sftp *)s;
+    LIBSSH2_SFTP_ATTRIBUTES a;
+    char *msg = NULL;
+
+    *size = 0;
+    *mtime = 0;
+    memset(&a, 0, sizeof a);
+    if (libssh2_sftp_stat(f->sftp, path, &a) == 0) {
+        if ((a.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) &&
+            LIBSSH2_SFTP_S_ISDIR(a.permissions))
+            return 0;
+        *size = a.filesize;
+        *mtime = (gint64)a.mtime;
+        return 1;
+    }
+    if (libssh2_session_last_error(f->ssh, &msg, NULL, 0) ==
+            LIBSSH2_ERROR_SFTP_PROTOCOL &&
+        libssh2_sftp_last_error(f->sftp) == 2)      /* no such file */
+        return 0;
+    return -1;
+}
+
 static gboolean sftp_ping(Session *s)
 {
     Sftp *f = (Sftp *)s;
@@ -873,7 +898,7 @@ static void sftp_close(Session *s)
 
 static const SessionOps sftp_ops = {
     sftp_list, sftp_download, sftp_upload, sftp_make_dir, sftp_remove_file,
-    sftp_remove_dir, sftp_ping, sftp_close
+    sftp_remove_dir, sftp_stat, sftp_ping, sftp_close
 };
 
 Session *sftp_open_session(const ConnInfo *info, LogFn log,

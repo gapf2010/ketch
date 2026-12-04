@@ -590,6 +590,105 @@ static gpointer browse_thread(gpointer data)
 
 /* -- transfer thread ------------------------------------------------ */
 
+/* An "all" answer, kept on the main thread until the queue empties. */
+static Overwrite overwrite_rule = OW_OVERWRITE;
+static gboolean overwrite_rule_set;
+
+typedef struct {
+    GMutex lock;
+    GCond cond;
+    gboolean answered, overwrite;
+    const QItem *item;
+    guint64 old_size, new_size;
+    gint64 old_mtime, new_mtime;
+} OverwritePrompt;
+
+void engine_reset_overwrite(void)
+{
+    overwrite_rule_set = FALSE;
+}
+
+/* Runs on the main thread: decides from an earlier "all" answer if there is
+ * one, otherwise asks. */
+static gboolean overwrite_idle(gpointer data)
+{
+    OverwritePrompt *op = data;
+    gboolean known = op->old_mtime && op->new_mtime;
+    gboolean overwrite;
+
+    if (overwrite_rule_set && overwrite_rule == OW_OVERWRITE_ALL)
+        overwrite = TRUE;
+    else if (overwrite_rule_set && overwrite_rule == OW_SKIP_ALL)
+        overwrite = FALSE;
+    else if (overwrite_rule_set && overwrite_rule == OW_NEWER_ALL && known)
+        overwrite = op->new_mtime > op->old_mtime;
+    else {
+        /* With no dates to compare, "newer" can't decide: ask. */
+        Overwrite a = ui->ask_overwrite(op->item, op->old_size, op->old_mtime,
+                                        op->new_size, op->new_mtime);
+        if (a == OW_OVERWRITE_ALL || a == OW_SKIP_ALL || a == OW_NEWER_ALL) {
+            overwrite_rule = a;
+            overwrite_rule_set = TRUE;
+        }
+        overwrite = a == OW_OVERWRITE || a == OW_OVERWRITE_ALL ||
+                    (a == OW_NEWER_ALL &&
+                     (!known || op->new_mtime > op->old_mtime));
+    }
+
+    g_mutex_lock(&op->lock);
+    op->overwrite = overwrite;
+    op->answered = TRUE;
+    g_cond_signal(&op->cond);
+    g_mutex_unlock(&op->lock);
+    return G_SOURCE_REMOVE;
+}
+
+/* Checks q's destination. Returns FALSE when the user chose to skip it. */
+static gboolean may_write(Session *s, QItem *q)
+{
+    OverwritePrompt op;
+    guint64 old_size = 0, new_size = q->size;
+    gint64 old_mtime = 0, new_mtime = 0;
+    GStatBuf st;
+    int exists;
+
+    if (q->upload) {
+        exists = s->ops->stat(s, q->remote, &old_size, &old_mtime);
+        if (exists == 1 && g_stat(q->local, &st) == 0) {
+            new_size = (guint64)st.st_size;
+            new_mtime = st.st_mtime;
+        }
+    } else {
+        exists = g_stat(q->local, &st) == 0 && !S_ISDIR(st.st_mode);
+        if (exists) {
+            old_size = (guint64)st.st_size;
+            old_mtime = st.st_mtime;
+            if (s->ops->stat(s, q->remote, &new_size, &new_mtime) != 1)
+                new_size = q->size;
+        }
+    }
+    if (exists != 1)            /* absent, or unknown: copy as before */
+        return TRUE;
+
+    memset(&op, 0, sizeof op);
+    g_mutex_init(&op.lock);
+    g_cond_init(&op.cond);
+    op.item = q;
+    op.old_size = old_size;
+    op.old_mtime = old_mtime;
+    op.new_size = new_size;
+    op.new_mtime = new_mtime;
+
+    g_idle_add(overwrite_idle, &op);
+    g_mutex_lock(&op.lock);
+    while (!op.answered)
+        g_cond_wait(&op.cond, &op.lock);
+    g_mutex_unlock(&op.lock);
+    g_cond_clear(&op.cond);
+    g_mutex_clear(&op.lock);
+    return op.overwrite;
+}
+
 typedef struct {
     Conn *conn;
     QItem *item;
@@ -670,7 +769,7 @@ static gpointer xfer_thread(gpointer data)
         Xfer x;
         Msg *m;
         char *err = NULL;
-        gboolean ok = FALSE, conn_failed = FALSE;
+        gboolean ok = FALSE, conn_failed = FALSE, skipped = FALSE;
 
         if (!q) {               /* idle: free the server's connection slot */
             if (s) {
@@ -693,9 +792,19 @@ static gpointer xfer_thread(gpointer data)
             x.conn = c;
             x.item = q;
             x.last = 0;
-            session_logf(s, "%s %s", q->upload ? "Uploading" : "Downloading",
-                         q->upload ? q->local : q->remote);
-            if (q->upload) {
+            skipped = !may_write(s, q);
+            if (skipped) {
+                session_logf(s, "Skipped %s: it already exists",
+                             q->upload ? q->remote : q->local);
+                ok = TRUE;
+            } else {
+                session_logf(s, "%s %s",
+                             q->upload ? "Uploading" : "Downloading",
+                             q->upload ? q->local : q->remote);
+            }
+            if (skipped) {
+                /* nothing to transfer */
+            } else if (q->upload) {
                 char *dir = path_parent(q->remote);
                 if (g_strcmp0(dir, last_dir)) {
                     make_remote_parents(s, q->remote);
@@ -716,9 +825,9 @@ static gpointer xfer_thread(gpointer data)
                 g_clear_pointer(&last_dir, g_free);
             }
         }
-        if (ok)
+        if (ok && !skipped)
             log_post(q->upload ? "Upload complete" : "Download complete", NULL);
-        else {
+        else if (!ok) {
             char *t = g_strdup_printf("Transfer %s (%s): %s",
                                       g_atomic_int_get(&q->cancel) ? "stopped"
                                                                    : "failed",
@@ -732,6 +841,7 @@ static gpointer xfer_thread(gpointer data)
         m->item = q;
         m->ok = ok;
         m->conn_failed = conn_failed;
+        m->skipped = skipped;
         post(m, c);
     }
     if (s)
