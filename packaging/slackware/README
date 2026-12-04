@@ -6,5 +6,8 @@ SFTP logins use the same keys as the ssh command, including ssh-agent and
 ~/.ssh/config. Saved connections remember each host's settings, but
 passwords and passphrases are never stored.
 
-GTK 3 and libssh2 are part of a full Slackware 15.0 installation, so there
-are no extra requirements.
+The package also contains ketch-tui, a terminal version that works without
+a desktop, for example over SSH.
+
+GTK 3, ncurses and libssh2 are part of a full Slackware 15.0 installation, so
+there are no extra requirements.

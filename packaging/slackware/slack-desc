@@ -14,6 +14,6 @@ ketch: folders by drag and drop, and keeps a queue of pending transfers.
 ketch: SFTP logins use the same keys as the ssh command. Saved connections
 ketch: never store passwords or passphrases.
 ketch:
+ketch: Includes ketch-tui, a terminal version for use without a desktop.
+ketch:
 ketch: Homepage: https://github.com/gapf2010/ketch
-ketch:
-ketch:

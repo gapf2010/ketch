@@ -1,4 +1,5 @@
 ketch
+ketch-tui
 proto_test
 key_test
 *.o

@@ -3,7 +3,9 @@ Section: net
 Priority: optional
 Maintainer: gapf2010 <gapf2010@gmail.com>
 Build-Depends: debhelper-compat (= 13),
+               libglib2.0-dev,
                libgtk-3-dev,
+               libncurses-dev,
                libssh2-1-dev,
                pkg-config
 Standards-Version: 4.6.2
@@ -23,3 +25,18 @@ Description: lightweight graphical FTP and SFTP client
  SFTP logins use the same keys as the ssh command, including ssh-agent
  and ~/.ssh/config. Saved connections remember each host's settings,
  but passwords and passphrases are never stored.
+ .
+ The terminal version is in the ketch-tui package.
+
+Package: ketch-tui
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Description: lightweight terminal FTP and SFTP client
+ ketch-tui is the terminal version of Ketch, a small FTP and SFTP client.
+ It shows local and remote files in two panels, copies files and whole
+ folders with the keyboard, and keeps a queue of pending uploads and
+ downloads. It needs no graphical desktop, so it works over SSH.
+ .
+ SFTP logins use the same keys as the ssh command, including ssh-agent
+ and ~/.ssh/config. It shares saved hosts and trusted host keys with the
+ graphical version, and never stores passwords or passphrases.

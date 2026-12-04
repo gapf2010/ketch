@@ -1,15 +1,12 @@
 /* main.c - Ketch: a small FTP/SFTP client for GTK 3.
  *
- * Threading: everything touching GTK or the transfer queue runs on the main
- * thread. Each connection owns two worker threads, each with its own server
- * session, so browsing keeps working during a transfer:
- *   browse thread - directory listings and folder expansion
- *   xfer thread   - one file at a time, fed by queue_pump()
- * Workers report back only through post(), which hands a Msg to the main loop.
+ * Connections, transfers and deletes run in engine.c, shared with ketch-tui.
+ * Everything here runs on the main thread: the engine hands each result to
+ * on_message() and asks its questions through the ui_* functions.
  */
 #include "connections.h"
+#include "engine.h"
 #include "icon_data.h"
-#include "proto.h"
 
 #include <errno.h>
 #include <glib/gstdio.h>
@@ -18,85 +15,15 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
-#ifdef HAVE_SFTP
-#include <libssh2.h>
-#endif
 
 #define MAX_LOG_LINES 5000
-#define MAX_DEPTH 64
-#define BROWSE_KEEPALIVE_SECS 45
-#define XFER_IDLE_SECS 20
-#define PROGRESS_INTERVAL_US 150000
 #define DND_TARGET "application/x-ketch-files"
 
 enum { F_ICON, F_NAME, F_SIZE, F_DATE, F_IS_DIR, F_BYTES, F_IS_LINK, F_N };
 enum { Q_DIR, Q_LOCAL, Q_REMOTE, Q_SIZE, Q_PCT, Q_STATUS, Q_ITEM, Q_N };
 enum { TARGET_FILES, TARGET_URIS };
 
-typedef enum { ST_PENDING, ST_ACTIVE, ST_DONE, ST_FAILED, ST_CANCELLED } State;
-
-typedef struct {
-    gboolean upload;
-    char *local, *remote;
-    guint64 size;
-    State state;
-    gint cancel;              /* atomic */
-    gboolean requeue;         /* back to pending when the worker finishes */
-    gboolean remove_when_done;
-    GtkTreeRowReference *row;
-} QItem;
-
-typedef enum { JOB_LIST, JOB_EXPAND, JOB_DELETE, JOB_QUIT } JobKind;
-
-typedef struct {
-    JobKind kind;
-    gboolean upload;
-    char *src, *dst;
-    GPtrArray *items;         /* JOB_DELETE: Entries named by full path */
-} Job;
-
-typedef struct {
-    gint refs;                /* atomic */
-    gint stop;                /* atomic */
-    ConnInfo info;
-    GAsyncQueue *browse_q;
-    GAsyncQueue *xfer_q;
-    GMutex pass_lock;
-    GHashTable *secrets;      /* passphrases by key path, and the password */
-} Conn;
-
-typedef enum {
-    M_CONNECTED, M_CONNECT_FAILED, M_LISTED, M_LIST_FAILED, M_ADD_ITEM,
-    M_PROGRESS, M_FINISHED, M_DELETED
-} MsgKind;
-
-typedef struct {
-    MsgKind kind;
-    Conn *conn;
-    char *path, *text;
-    GPtrArray *entries;
-    QItem *item;
-    guint64 done;
-    gboolean upload, ok, conn_failed;
-    char *local, *remote;
-    guint64 size;
-} Msg;
-
-typedef struct {
-    GMutex lock;
-    GCond cond;
-    gboolean answered, accepted;
-    const char *host, *fingerprint;
-    int port;
-} HostPrompt;
-
-typedef struct {
-    GMutex lock;
-    GCond cond;
-    gboolean answered;
-    const char *title, *text;
-    char *secret;
-} PassPrompt;
+#define ROW(q) ((GtkTreeRowReference *)(q)->ui)
 
 typedef struct {
     gboolean remote;
@@ -126,7 +53,6 @@ static void queue_pump(void);
 static void panel_load_local(const char *path);
 static void remote_list(const char *path);
 static void do_disconnect(void);
-static gint entry_cmp(gconstpointer a, gconstpointer b);
 
 /* -- small helpers -------------------------------------------------- */
 
@@ -159,95 +85,7 @@ static void log_line(const char *msg)
     gtk_text_buffer_place_cursor(app.log, &end);
 }
 
-static char *path_join(const char *dir, const char *name)
-{
-    size_t n = strlen(dir);
-    if (n && dir[n - 1] == '/')
-        return g_strconcat(dir, name, NULL);
-    return g_strconcat(dir, "/", name, NULL);
-}
-
-static char *path_parent(const char *path)
-{
-    return g_path_get_dirname(path);
-}
-
-static void secret_free(gpointer p)
-{
-    if (p) {
-        memset(p, 0, strlen(p));
-        g_free(p);
-    }
-}
-
-static Conn *conn_ref(Conn *c)
-{
-    g_atomic_int_inc(&c->refs);
-    return c;
-}
-
-static void conn_unref(Conn *c)
-{
-    if (!g_atomic_int_dec_and_test(&c->refs))
-        return;
-    secret_free(c->info.pass);
-    g_hash_table_destroy(c->secrets);
-    g_free(c->info.key_path);
-    g_mutex_clear(&c->pass_lock);
-    g_free(c->info.host);
-    g_free(c->info.user);
-    g_async_queue_unref(c->browse_q);
-    g_async_queue_unref(c->xfer_q);
-    g_free(c);
-}
-
-static void msg_free(Msg *m)
-{
-    if (m->conn)
-        conn_unref(m->conn);
-    g_free(m->path);
-    g_free(m->text);
-    g_free(m->local);
-    g_free(m->remote);
-    if (m->entries)
-        g_ptr_array_unref(m->entries);
-    g_free(m);
-}
-
-static Job *job_new(JobKind kind, gboolean upload, const char *src,
-                    const char *dst)
-{
-    Job *j = g_new0(Job, 1);
-    j->kind = kind;
-    j->upload = upload;
-    j->src = g_strdup(src);
-    j->dst = g_strdup(dst);
-    return j;
-}
-
-static void job_free(Job *j)
-{
-    g_free(j->src);
-    g_free(j->dst);
-    if (j->items)
-        g_ptr_array_unref(j->items);
-    g_free(j);
-}
-
 /* -- messages from workers ------------------------------------------ */
-
-static gboolean log_idle(gpointer data)
-{
-    log_line(data);
-    g_free(data);
-    return G_SOURCE_REMOVE;
-}
-
-static void log_post(const char *msg, void *ud)
-{
-    (void)ud;
-    g_idle_add(log_idle, g_strdup(msg));
-}
 
 static void set_connected_ui(const char *label)
 {
@@ -277,7 +115,7 @@ static void queue_update_label(void)
 
 static void item_show(QItem *q, int pct)
 {
-    GtkTreePath *p = gtk_tree_row_reference_get_path(q->row);
+    GtkTreePath *p = gtk_tree_row_reference_get_path(ROW(q));
     GtkTreeIter it;
 
     if (!p)
@@ -292,7 +130,7 @@ static void item_show(QItem *q, int pct)
 
 static void item_free(QItem *q)
 {
-    gtk_tree_row_reference_free(q->row);
+    gtk_tree_row_reference_free(ROW(q));
     g_free(q->local);
     g_free(q->remote);
     g_free(q);
@@ -300,7 +138,7 @@ static void item_free(QItem *q)
 
 static void item_remove(QItem *q)
 {
-    GtkTreePath *p = gtk_tree_row_reference_get_path(q->row);
+    GtkTreePath *p = gtk_tree_row_reference_get_path(ROW(q));
     GtkTreeIter it;
 
     if (p && gtk_tree_model_get_iter(GTK_TREE_MODEL(app.queue), &it, p))
@@ -330,7 +168,7 @@ static void queue_append(gboolean upload, const char *local, const char *remote,
         Q_STATUS, state_text(q), Q_ITEM, q, -1);
     g_free(sz);
     p = gtk_tree_model_get_path(GTK_TREE_MODEL(app.queue), &it);
-    q->row = gtk_tree_row_reference_new(GTK_TREE_MODEL(app.queue), p);
+    q->ui = gtk_tree_row_reference_new(GTK_TREE_MODEL(app.queue), p);
     gtk_tree_path_free(p);
 
     g_queue_push_tail(&app.pending, q);
@@ -362,7 +200,7 @@ static void queue_pump(void)
     app.active = q;
     item_show(q, 0);
     queue_update_label();
-    g_async_queue_push(app.conn->xfer_q, q);
+    engine_transfer(app.conn, q);
 }
 
 static void item_finished(Msg *m)
@@ -436,9 +274,8 @@ static void on_remote_listed(Msg *m)
     }
 }
 
-static gboolean msg_idle(gpointer data)
+static void on_message(Msg *m)
 {
-    Msg *m = data;
     gboolean current = m->conn == app.conn;
 
     switch (m->kind) {
@@ -499,21 +336,11 @@ static gboolean msg_idle(gpointer data)
         }
         break;
     }
-    msg_free(m);
-    return G_SOURCE_REMOVE;
 }
 
-static void post(Msg *m, Conn *c)
+static gboolean ui_confirm_hostkey(const char *host, int port,
+                                   const char *fingerprint)
 {
-    m->conn = conn_ref(c);
-    g_idle_add(msg_idle, m);
-}
-
-/* -- host key prompt (asked from a worker, answered on the main thread) */
-
-static gboolean hostkey_idle(gpointer data)
-{
-    HostPrompt *hp = data;
     GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(app.window),
         GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO,
         "Trust this server?");
@@ -522,53 +349,20 @@ static gboolean hostkey_idle(gpointer data)
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d),
         "First connection to %s:%d.\n\nHost key fingerprint:\n%s\n\n"
         "Only continue if this matches the fingerprint your server "
-        "administrator gave you.", hp->host, hp->port, hp->fingerprint);
+        "administrator gave you.", host, port, fingerprint);
     ok = gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_YES;
     gtk_widget_destroy(d);
-
-    g_mutex_lock(&hp->lock);
-    hp->accepted = ok;
-    hp->answered = TRUE;
-    g_cond_signal(&hp->cond);
-    g_mutex_unlock(&hp->lock);
-    return G_SOURCE_REMOVE;
+    return ok;
 }
 
-static gboolean hostkey_ask(const char *host, int port, const char *fingerprint,
-                            void *ud)
+static char *ui_ask_secret(const char *title, const char *text)
 {
-    HostPrompt hp;
-
-    (void)ud;
-    memset(&hp, 0, sizeof hp);
-    g_mutex_init(&hp.lock);
-    g_cond_init(&hp.cond);
-    hp.host = host;
-    hp.port = port;
-    hp.fingerprint = fingerprint;
-
-    g_idle_add(hostkey_idle, &hp);
-    g_mutex_lock(&hp.lock);
-    while (!hp.answered)
-        g_cond_wait(&hp.cond, &hp.lock);
-    g_mutex_unlock(&hp.lock);
-
-    g_cond_clear(&hp.cond);
-    g_mutex_clear(&hp.lock);
-    return hp.accepted;
-}
-
-/* -- key passphrase prompt (same pattern as the host key prompt) ------ */
-
-static gboolean pass_idle(gpointer data)
-{
-    PassPrompt *pp = data;
-    GtkWidget *d = gtk_dialog_new_with_buttons(pp->title,
+    GtkWidget *d = gtk_dialog_new_with_buttons(title,
         GTK_WINDOW(app.window), GTK_DIALOG_MODAL,
         "_Cancel", GTK_RESPONSE_CANCEL, "_OK", GTK_RESPONSE_OK, NULL);
     GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(d));
     GtkWidget *entry = gtk_entry_new();
-    GtkWidget *label = gtk_label_new(pp->text);
+    GtkWidget *label = gtk_label_new(text);
     char *secret = NULL;
 
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
@@ -585,522 +379,9 @@ static gboolean pass_idle(gpointer data)
         secret = g_strdup(gtk_entry_get_text(GTK_ENTRY(entry)));
     gtk_entry_set_text(GTK_ENTRY(entry), "");
     gtk_widget_destroy(d);
-
-    g_mutex_lock(&pp->lock);
-    pp->secret = secret;
-    pp->answered = TRUE;
-    g_cond_signal(&pp->cond);
-    g_mutex_unlock(&pp->lock);
-    return G_SOURCE_REMOVE;
-}
-
-#define PASSWORD_SLOT "\001password"
-
-/* Secrets are remembered for the life of the connection only, because the
- * transfer session and any reconnect need them again. The lock also keeps the
- * two sessions from asking at the same time. */
-static char *ask_secret(Conn *c, const char *slot, gboolean retry,
-                        const char *title, const char *text)
-{
-    PassPrompt pp;
-    char *cached;
-
-    g_mutex_lock(&c->pass_lock);
-    cached = retry ? NULL : g_hash_table_lookup(c->secrets, slot);
-    if (cached) {
-        cached = g_strdup(cached);
-        g_mutex_unlock(&c->pass_lock);
-        return cached;
-    }
-    memset(&pp, 0, sizeof pp);
-    g_mutex_init(&pp.lock);
-    g_cond_init(&pp.cond);
-    pp.title = title;
-    pp.text = text;
-
-    g_idle_add(pass_idle, &pp);
-    g_mutex_lock(&pp.lock);
-    while (!pp.answered)
-        g_cond_wait(&pp.cond, &pp.lock);
-    g_mutex_unlock(&pp.lock);
-    g_cond_clear(&pp.cond);
-    g_mutex_clear(&pp.lock);
-
-    if (pp.secret)
-        g_hash_table_replace(c->secrets, g_strdup(slot), g_strdup(pp.secret));
-    else
-        g_hash_table_remove(c->secrets, slot);
-    g_mutex_unlock(&c->pass_lock);
-    return pp.secret;
-}
-
-static char *passphrase_ask(const char *path, gboolean retry, void *ud)
-{
-    char *text = g_strdup_printf("%sEnter the passphrase for\n%s",
-                                 retry ? "Wrong passphrase. " : "", path);
-    char *secret = ask_secret(ud, path, retry, "Private key passphrase", text);
-
-    g_free(text);
     return secret;
 }
 
-static char *password_ask(const char *host, const char *user, gboolean retry,
-                          void *ud)
-{
-    Conn *c = ud;
-    char *text = g_strdup_printf("%sEnter the password for %s on %s%s",
-        retry ? "Wrong password. " : "", user, host,
-        c->info.proto == PROTO_FTP
-            ? "\n\nPlain FTP sends it unencrypted." : "");
-    char *secret = ask_secret(c, PASSWORD_SLOT, retry, "Password", text);
-
-    g_free(text);
-    return secret;
-}
-
-static Session *open_session(Conn *c, char **err)
-{
-    SessionCallbacks cb = { hostkey_ask, passphrase_ask, password_ask, c };
-    return session_open(&c->info, log_post, &cb, err);
-}
-
-/* -- browse thread -------------------------------------------------- */
-
-static void post_item(Conn *c, gboolean upload, const char *local,
-                      const char *remote, guint64 size)
-{
-    Msg *m = g_new0(Msg, 1);
-    m->kind = M_ADD_ITEM;
-    m->upload = upload;
-    m->local = g_strdup(local);
-    m->remote = g_strdup(remote);
-    m->size = size;
-    post(m, c);
-}
-
-static void expand_local(Conn *c, const char *src, const char *dst, int depth)
-{
-    GDir *dir;
-    const char *name;
-
-    if (depth > MAX_DEPTH || !(dir = g_dir_open(src, 0, NULL)))
-        return;
-    while ((name = g_dir_read_name(dir)) && !g_atomic_int_get(&c->stop)) {
-        char *s = path_join(src, name), *d = path_join(dst, name);
-        GStatBuf st;
-
-        /* lstat: never follow a symlink into a loop. */
-        if (g_lstat(s, &st) == 0) {
-            if (S_ISDIR(st.st_mode))
-                expand_local(c, s, d, depth + 1);
-            else if (S_ISREG(st.st_mode))
-                post_item(c, TRUE, s, d, (guint64)st.st_size);
-        }
-        g_free(s);
-        g_free(d);
-    }
-    g_dir_close(dir);
-}
-
-static void expand_remote(Conn *c, Session *s, const char *src, const char *dst,
-                          int depth)
-{
-    GPtrArray *list;
-    char *err = NULL;
-
-    if (depth > MAX_DEPTH || g_atomic_int_get(&c->stop))
-        return;
-    list = s->ops->list(s, src, &err);
-    if (!list) {
-        session_logf(s, "Cannot read %s: %s", src, err);
-        g_free(err);
-        return;
-    }
-    for (guint i = 0; i < list->len; i++) {
-        Entry *e = list->pdata[i];
-        char *r = path_join(src, e->name), *l = path_join(dst, e->name);
-
-        if (e->is_dir && !e->is_link)
-            expand_remote(c, s, r, l, depth + 1);
-        else if (!e->is_dir)
-            post_item(c, FALSE, l, r, e->size);
-        else
-            session_logf(s, "Skipping linked folder %s", r);
-        g_free(r);
-        g_free(l);
-    }
-    g_ptr_array_unref(list);
-}
-
-/* -- deleting ------------------------------------------------------- */
-
-static void delete_error(const char *path, const char *why, guint *errors)
-{
-    char *t = g_strdup_printf("Cannot delete %s: %s", path, why);
-    log_post(t, NULL);
-    g_free(t);
-    (*errors)++;
-}
-
-static void post_deleted(Conn *c, guint total, guint errors)
-{
-    Msg *m = g_new0(Msg, 1);
-
-    m->kind = M_DELETED;
-    m->ok = errors == 0;
-    m->text = errors
-        ? g_strdup_printf("Delete finished with %u error(s); anything that "
-                          "failed is still there.", errors)
-        : g_strdup_printf("Deleted %u item(s).", total);
-    if (c)
-        post(m, c);
-    else
-        g_idle_add(msg_idle, m);
-}
-
-/* Links are removed as links: lstat() and a check of is_link are what stop a
- * delete from following one out of the selected folder. */
-static void delete_local(const char *path, int depth, guint *errors)
-{
-    GStatBuf st;
-
-    if (g_lstat(path, &st) != 0) {
-        delete_error(path, g_strerror(errno), errors);
-    } else if (!S_ISDIR(st.st_mode)) {
-        if (g_unlink(path) != 0)
-            delete_error(path, g_strerror(errno), errors);
-    } else if (depth > MAX_DEPTH) {
-        delete_error(path, "folders are nested too deeply", errors);
-    } else {
-        GError *e = NULL;
-        GDir *dir = g_dir_open(path, 0, &e);
-        const char *name;
-
-        if (!dir) {
-            delete_error(path, e->message, errors);
-            g_error_free(e);
-            return;
-        }
-        while ((name = g_dir_read_name(dir))) {
-            char *child = path_join(path, name);
-            delete_local(child, depth + 1, errors);
-            g_free(child);
-        }
-        g_dir_close(dir);
-        if (g_rmdir(path) != 0)
-            delete_error(path, g_strerror(errno), errors);
-    }
-}
-
-static gpointer delete_local_thread(gpointer data)
-{
-    GPtrArray *items = data;
-    guint errors = 0;
-
-    for (guint i = 0; i < items->len; i++)
-        delete_local(((Entry *)items->pdata[i])->name, 0, &errors);
-    post_deleted(NULL, items->len, errors);
-    g_ptr_array_unref(items);
-    return NULL;
-}
-
-static void delete_remote(Conn *c, Session *s, const char *path, gboolean is_dir,
-                          gboolean is_link, int depth, guint *errors)
-{
-    char *err = NULL;
-    gboolean ok;
-
-    if (s->dead || g_atomic_int_get(&c->stop)) {
-        delete_error(path, "connection closed", errors);
-        return;
-    }
-    if (is_dir && !is_link) {
-        GPtrArray *list;
-
-        if (depth > MAX_DEPTH) {
-            delete_error(path, "folders are nested too deeply", errors);
-            return;
-        }
-        list = s->ops->list(s, path, &err);
-        if (!list) {
-            delete_error(path, err, errors);
-            g_free(err);
-            return;
-        }
-        for (guint i = 0; i < list->len; i++) {
-            Entry *e = list->pdata[i];
-            char *child = path_join(path, e->name);
-            delete_remote(c, s, child, e->is_dir, e->is_link, depth + 1, errors);
-            g_free(child);
-        }
-        g_ptr_array_unref(list);
-        ok = s->ops->remove_dir(s, path, &err);
-    } else {
-        ok = s->ops->remove_file(s, path, &err);
-    }
-    if (!ok) {
-        delete_error(path, err, errors);
-        g_free(err);
-    }
-}
-
-static gpointer browse_thread(gpointer data)
-{
-    Conn *c = data;
-    char *err = NULL;
-    Session *s = open_session(c, &err);
-    Msg *m = g_new0(Msg, 1);
-
-    if (!s) {
-        m->kind = M_CONNECT_FAILED;
-        m->text = err;
-        post(m, c);
-        conn_unref(c);
-        return NULL;
-    }
-    m->kind = M_CONNECTED;
-    m->path = g_strdup(s->home);
-    post(m, c);
-
-    for (;;) {
-        Job *j = g_async_queue_timeout_pop(c->browse_q,
-                                           BROWSE_KEEPALIVE_SECS * G_USEC_PER_SEC);
-        if (!j) {
-            if (g_atomic_int_get(&c->stop) || !s->ops->ping(s))
-                s->dead = TRUE;
-            if (s->dead) {
-                s->ops->close(s);
-                err = NULL;
-                s = g_atomic_int_get(&c->stop) ? NULL
-                    : open_session(c, &err);
-                g_free(err);
-                if (!s)
-                    break;
-            }
-            continue;
-        }
-        if (j->kind == JOB_QUIT) {
-            job_free(j);
-            break;
-        }
-        if (s->dead) {          /* the server dropped us: reconnect once */
-            s->ops->close(s);
-            err = NULL;
-            s = open_session(c, &err);
-            if (!s) {
-                m = g_new0(Msg, 1);
-                m->kind = M_LIST_FAILED;
-                m->path = g_strdup(j->src);
-                m->text = err;
-                post(m, c);
-                job_free(j);
-                break;
-            }
-        }
-        if (j->kind == JOB_LIST) {
-            GPtrArray *list;
-            err = NULL;
-            list = s->ops->list(s, j->src, &err);
-            if (!list && s->dead) {
-                s->ops->close(s);
-                g_free(err);
-                err = NULL;
-                s = open_session(c, &err);
-                if (s)
-                    list = s->ops->list(s, j->src, &err);
-            }
-            m = g_new0(Msg, 1);
-            m->path = g_strdup(j->src);
-            if (list) {
-                m->kind = M_LISTED;
-                m->entries = list;
-            } else {
-                m->kind = M_LIST_FAILED;
-                m->text = err;
-            }
-            post(m, c);
-            if (!s) {
-                job_free(j);
-                break;
-            }
-        } else if (j->kind == JOB_DELETE) {
-            guint errors = 0;
-            for (guint i = 0; i < j->items->len; i++) {
-                Entry *e = j->items->pdata[i];
-                delete_remote(c, s, e->name, e->is_dir, e->is_link, 0, &errors);
-            }
-            post_deleted(c, j->items->len, errors);
-        } else if (j->upload) {
-            expand_local(c, j->src, j->dst, 0);
-        } else {
-            expand_remote(c, s, j->src, j->dst, 0);
-        }
-        job_free(j);
-    }
-    if (s)
-        s->ops->close(s);
-    if (!g_atomic_int_get(&c->stop)) {   /* gave up: tell the UI */
-        m = g_new0(Msg, 1);
-        m->kind = M_CONNECT_FAILED;
-        m->text = g_strdup("Connection to the server was lost");
-        post(m, c);
-    }
-    conn_unref(c);
-    return NULL;
-}
-
-/* -- transfer thread ------------------------------------------------ */
-
-typedef struct {
-    Conn *conn;
-    QItem *item;
-    gint64 last;
-} Xfer;
-
-static gboolean xfer_progress(guint64 done, void *ud)
-{
-    Xfer *x = ud;
-    gint64 now = g_get_monotonic_time();
-
-    if (g_atomic_int_get(&x->item->cancel) || g_atomic_int_get(&x->conn->stop))
-        return FALSE;
-    if (now - x->last >= PROGRESS_INTERVAL_US) {
-        Msg *m = g_new0(Msg, 1);
-        x->last = now;
-        m->kind = M_PROGRESS;
-        m->item = x->item;
-        m->done = done;
-        post(m, x->conn);
-    }
-    return TRUE;
-}
-
-static void make_remote_parents(Session *s, const char *remote)
-{
-    char *dir = path_parent(remote);
-    char **parts = g_strsplit(dir, "/", -1);
-    GString *cur = g_string_new(NULL);
-
-    for (char **p = parts; *p; p++) {
-        if (!**p)
-            continue;
-        g_string_append_c(cur, '/');
-        g_string_append(cur, *p);
-        s->ops->make_dir(s, cur->str);
-    }
-    g_string_free(cur, TRUE);
-    g_strfreev(parts);
-    g_free(dir);
-}
-
-/* Downloads land in "<name>.part" and are renamed only after success, so a
- * failed transfer never destroys an existing file. */
-static gboolean do_download(Session *s, QItem *q, Xfer *x, char **err)
-{
-    char *dir = g_path_get_dirname(q->local);
-    char *tmp = g_strconcat(q->local, ".part", NULL);
-    gboolean ok;
-
-    if (g_mkdir_with_parents(dir, 0755) != 0) {
-        *err = g_strdup_printf("Cannot create %s", dir);
-        g_free(dir);
-        g_free(tmp);
-        return FALSE;
-    }
-    ok = s->ops->download(s, q->remote, tmp, xfer_progress, x, err);
-    if (ok && g_rename(tmp, q->local) != 0) {
-        *err = g_strdup_printf("Cannot write %s", q->local);
-        ok = FALSE;
-    }
-    if (!ok)
-        g_unlink(tmp);
-    g_free(dir);
-    g_free(tmp);
-    return ok;
-}
-
-static gpointer xfer_thread(gpointer data)
-{
-    Conn *c = data;
-    Session *s = NULL;
-    char *last_dir = NULL;
-
-    for (;;) {
-        QItem *q = g_async_queue_timeout_pop(c->xfer_q,
-                                             XFER_IDLE_SECS * G_USEC_PER_SEC);
-        Xfer x;
-        Msg *m;
-        char *err = NULL;
-        gboolean ok = FALSE, conn_failed = FALSE;
-
-        if (!q) {               /* idle: free the server's connection slot */
-            if (s) {
-                s->ops->close(s);
-                s = NULL;
-                g_clear_pointer(&last_dir, g_free);
-            }
-            if (g_atomic_int_get(&c->stop))
-                break;
-            continue;
-        }
-        if (q == (QItem *)c)    /* quit marker */
-            break;
-
-        if (!s) {
-            s = open_session(c, &err);
-            conn_failed = s == NULL;
-        }
-        if (s) {
-            x.conn = c;
-            x.item = q;
-            x.last = 0;
-            session_logf(s, "%s %s", q->upload ? "Uploading" : "Downloading",
-                         q->upload ? q->local : q->remote);
-            if (q->upload) {
-                char *dir = path_parent(q->remote);
-                if (g_strcmp0(dir, last_dir)) {
-                    make_remote_parents(s, q->remote);
-                    g_free(last_dir);
-                    last_dir = dir;
-                } else {
-                    g_free(dir);
-                }
-                ok = s->ops->upload(s, q->local, q->remote, xfer_progress, &x,
-                                    &err);
-            } else {
-                ok = do_download(s, q, &x, &err);
-            }
-            /* After a cancel or broken stream the session state is unknown. */
-            if (s->dead) {
-                s->ops->close(s);
-                s = NULL;
-                g_clear_pointer(&last_dir, g_free);
-            }
-        }
-        if (ok)
-            log_post(q->upload ? "Upload complete" : "Download complete", NULL);
-        else {
-            char *t = g_strdup_printf("Transfer %s (%s): %s",
-                                      g_atomic_int_get(&q->cancel) ? "stopped"
-                                                                   : "failed",
-                                      q->upload ? q->local : q->remote, err);
-            log_post(t, NULL);
-            g_free(t);
-        }
-        g_free(err);
-        m = g_new0(Msg, 1);
-        m->kind = M_FINISHED;
-        m->item = q;
-        m->ok = ok;
-        m->conn_failed = conn_failed;
-        post(m, c);
-    }
-    if (s)
-        s->ops->close(s);
-    g_free(last_dir);
-    conn_unref(c);
-    return NULL;
-}
 
 /* -- connecting ----------------------------------------------------- */
 
@@ -1110,35 +391,18 @@ static void do_disconnect(void)
 
     if (!c)
         return;
-    g_atomic_int_set(&c->stop, 1);
     if (app.active) {
         app.active->requeue = TRUE;
         g_atomic_int_set(&app.active->cancel, 1);
     }
-    g_async_queue_push(c->browse_q, job_new(JOB_QUIT, FALSE, NULL, NULL));
-    g_async_queue_push(c->xfer_q, c);
     app.conn = NULL;
     app.connected = FALSE;
-    conn_unref(c);
+    engine_disconnect(c);
     gtk_list_store_clear(app.remote.store);
     gtk_entry_set_text(GTK_ENTRY(app.remote.path_entry), "");
     g_clear_pointer(&app.remote.cwd, g_free);
     set_connected_ui("Connect");
     log_line("Disconnected.");
-}
-
-/* Skips an ftp:// or sftp:// prefix, which also decides the protocol. */
-static const char *strip_scheme(const char *host, Protocol *proto)
-{
-    if (g_str_has_prefix(host, "sftp://")) {
-        *proto = PROTO_SFTP;
-        return host + 7;
-    }
-    if (g_str_has_prefix(host, "ftp://")) {
-        *proto = PROTO_FTP;
-        return host + 6;
-    }
-    return host;
 }
 
 static void on_connect(GtkButton *b, gpointer ud)
@@ -1157,7 +421,7 @@ static void on_connect(GtkButton *b, gpointer ud)
         do_disconnect();
         return;
     }
-    host = strip_scheme(host, &proto);
+    host = engine_strip_scheme(host, &proto);
 #ifdef HAVE_SFTP
     /* Keeps the selector, and with it a default port, in step with a prefix. */
     gtk_combo_box_set_active(GTK_COMBO_BOX(app.proto), proto == PROTO_SFTP);
@@ -1181,31 +445,14 @@ static void on_connect(GtkButton *b, gpointer ud)
     g_free(app.last_target);
     app.last_target = target;
 
-    c = g_new0(Conn, 1);
-    c->refs = 3;                /* app, browse thread, xfer thread */
-    c->info.proto = proto;
-    c->info.host = g_strdup(host);
-    c->info.port = port;
-    c->info.user = g_strdup(user);
-    c->info.key_path = g_strdup(app.bar_key);
-    c->browse_q = g_async_queue_new();
-    c->xfer_q = g_async_queue_new();
-    g_mutex_init(&c->pass_lock);
-    c->secrets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
-                                       secret_free);
-    /* A typed password goes where a prompted one would, so a wrong one is
-     * corrected once and the transfer session gets the right one. */
-    if (gtk_entry_get_text(GTK_ENTRY(app.pass))[0])
-        g_hash_table_replace(c->secrets, g_strdup(PASSWORD_SLOT),
-                             g_strdup(gtk_entry_get_text(GTK_ENTRY(app.pass))));
-    app.conn = c;
-    set_connected_ui("Cancel");
     msg = g_strdup_printf("Connecting to %s:%d (%s)...", host, port,
                           proto == PROTO_SFTP ? "SFTP" : "FTP");
     log_line(msg);
     g_free(msg);
-    g_thread_unref(g_thread_new("browse", browse_thread, c));
-    g_thread_unref(g_thread_new("xfer", xfer_thread, c));
+    c = engine_connect(proto, host, port, user, app.bar_key,
+                       gtk_entry_get_text(GTK_ENTRY(app.pass)));
+    app.conn = c;
+    set_connected_ui("Cancel");
 }
 
 /* Enter in a field only ever connects. Unlike the button it must not disconnect,
@@ -1237,7 +484,7 @@ static void on_connections(GtkButton *b, gpointer ud)
     Saved cur, *pick;
     Protocol proto = gtk_combo_box_get_active(GTK_COMBO_BOX(app.proto)) == 1
                          ? PROTO_SFTP : PROTO_FTP;
-    const char *host = strip_scheme(gtk_entry_get_text(GTK_ENTRY(app.host)),
+    const char *host = engine_strip_scheme(gtk_entry_get_text(GTK_ENTRY(app.host)),
                                     &proto);
     const char *port_s;
 
@@ -1309,19 +556,10 @@ static void on_proto_changed(GtkComboBox *combo, gpointer ud)
 
 /* -- file panels ---------------------------------------------------- */
 
-static gint entry_cmp(gconstpointer pa, gconstpointer pb)
-{
-    const Entry *a = *(Entry *const *)pa, *b = *(Entry *const *)pb;
-    if (a->is_dir != b->is_dir)
-        return a->is_dir ? -1 : 1;
-    return g_utf8_collate(a->name, b->name);
-}
-
 static void remote_list(const char *path)
 {
     if (app.conn)
-        g_async_queue_push(app.conn->browse_q,
-                           job_new(JOB_LIST, FALSE, path, NULL));
+        engine_list(app.conn, path);
 }
 
 static void panel_load_local(const char *path)
@@ -1435,8 +673,7 @@ static void enqueue_path(gboolean upload, const char *src, const char *dst,
                          gboolean is_dir, guint64 size)
 {
     if (is_dir)
-        g_async_queue_push(app.conn->browse_q,
-                           job_new(JOB_EXPAND, upload, src, dst));
+        engine_expand(app.conn, upload, src, dst);
     else if (upload)
         queue_append(TRUE, src, dst, size);
     else
@@ -1625,11 +862,9 @@ static void menu_delete(GtkMenuItem *i, gpointer ud)
         return;
     }
     if (!p->remote) {
-        g_thread_unref(g_thread_new("delete", delete_local_thread, items));
+        engine_delete_local(items);
     } else if (app.conn) {      /* the dialog ran a main loop */
-        Job *j = job_new(JOB_DELETE, FALSE, NULL, NULL);
-        j->items = items;
-        g_async_queue_push(app.conn->browse_q, j);
+        engine_delete_remote(app.conn, items);
     } else {
         g_ptr_array_unref(items);
     }
@@ -2250,42 +1485,25 @@ static void set_icon(void)
     g_list_free_full(icons, g_object_unref);
 }
 
-/* Moves settings from when this program was called Ferry, so that trusted host
- * keys stay trusted. */
-static void migrate_config(void)
-{
-    char *old = g_build_filename(g_get_user_config_dir(), "ferry", NULL);
-    char *cur = g_build_filename(g_get_user_config_dir(), "ketch", NULL);
-
-    if (g_file_test(old, G_FILE_TEST_IS_DIR) &&
-        !g_file_test(cur, G_FILE_TEST_EXISTS))
-        g_rename(old, cur);
-    g_free(old);
-    g_free(cur);
-}
-
 int main(int argc, char **argv)
 {
+    static const EngineUI ui = {
+        on_message, log_line, ui_confirm_hostkey, ui_ask_secret
+    };
+
     /* Before gtk_init: desktops match this to ketch.desktop for the taskbar. */
     g_set_prgname("ketch");
     g_set_application_name("Ketch");
     gtk_init(&argc, &argv);
     set_icon();
-    migrate_config();
-#ifdef HAVE_SFTP
-    if (libssh2_init(0) != 0) {
-        g_printerr("libssh2_init failed\n");
+    if (!engine_init(&ui))
         return 1;
-    }
-#endif
     g_queue_init(&app.pending);
     app.window = build_window();
     panel_load_local(g_get_home_dir());
     gtk_widget_show_all(app.window);
     log_line("Ready.");
     gtk_main();
-#ifdef HAVE_SFTP
-    libssh2_exit();
-#endif
+    engine_exit();
     return 0;
 }

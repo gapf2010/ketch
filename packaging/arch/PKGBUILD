@@ -1,25 +1,38 @@
 # Maintainer: gapf2010 <gapf2010@gmail.com>
-pkgname=ketch
-pkgver=0.1.1
+pkgbase=ketch
+pkgname=('ketch' 'ketch-tui')
+pkgver=0.2.0
 pkgrel=1
-pkgdesc='Lightweight graphical FTP and SFTP client'
+pkgdesc='Lightweight FTP and SFTP client'
 arch=('x86_64' 'aarch64')
 url='https://github.com/gapf2010/ketch'
 license=('MIT')
-depends=('glib2' 'gdk-pixbuf2' 'gtk3' 'libssh2')
-makedepends=('pkgconf')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+makedepends=('pkgconf' 'glib2' 'gtk3' 'libssh2' 'ncurses')
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 # Fill in with `updpkgsums` once the v$pkgver tag is on GitHub.
 sha256sums=('SKIP')
 
 build() {
-  cd "$pkgname-$pkgver"
+  cd "$pkgbase-$pkgver"
   make
 }
 
-package() {
-  cd "$pkgname-$pkgver"
-  make DESTDIR="$pkgdir" PREFIX=/usr install
+package_ketch() {
+  pkgdesc='Lightweight graphical FTP and SFTP client'
+  depends=('glib2' 'gdk-pixbuf2' 'gtk3' 'libssh2')
+
+  cd "$pkgbase-$pkgver"
+  make DESTDIR="$pkgdir" PREFIX=/usr install-gui
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
+
+package_ketch-tui() {
+  pkgdesc='Lightweight terminal FTP and SFTP client'
+  depends=('glib2' 'libssh2' 'ncurses')
+
+  cd "$pkgbase-$pkgver"
+  make DESTDIR="$pkgdir" PREFIX=/usr install-tui
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

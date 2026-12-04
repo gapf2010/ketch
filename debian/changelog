@@ -1,3 +1,9 @@
+ketch (0.2.0-1) unstable; urgency=medium
+
+  * New ketch-tui package: a terminal version using ncurses.
+
+ -- gapf2010 <gapf2010@gmail.com>  Fri, 04 Dec 2026 05:09:00 -0500
+
 ketch (0.1.1-1) unstable; urgency=medium
 
   * Initial release.

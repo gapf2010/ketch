@@ -1,7 +1,14 @@
 # Ketch
 
-A small FTP and SFTP client for Linux, written in C with GTK 3. Its only
-dependencies are GTK 3 and libssh2. FTP is implemented directly on sockets.
+A small FTP and SFTP client for Linux, written in C. It comes in two versions
+that share all their connection code:
+
+- `ketch`, with a GTK 3 window
+- `ketch-tui`, for the terminal, using ncurses; it needs no desktop, so it also
+  works over SSH
+
+Their only dependencies are GTK 3 (for `ketch`), ncurses (for `ketch-tui`), GLib
+and libssh2. FTP is implemented directly on sockets.
 
 ![Ketch](docs/screenshot.png)
 
@@ -9,14 +16,18 @@ dependencies are GTK 3 and libssh2. FTP is implemented directly on sockets.
 
 Debian/Ubuntu:
 
-    sudo apt install build-essential pkg-config libgtk-3-dev libssh2-1-dev
+    sudo apt install build-essential pkg-config libgtk-3-dev libncurses-dev libssh2-1-dev
     make
-    ./ketch
+    ./ketch          # or ./ketch-tui
 
-Fedora: `sudo dnf install gcc make pkgconf-pkg-config gtk3-devel libssh2-devel`
-Arch: `sudo pacman -S base-devel gtk3 libssh2`
+Fedora: `sudo dnf install gcc make pkgconf-pkg-config gtk3-devel ncurses-devel libssh2-devel`
+Arch: `sudo pacman -S base-devel gtk3 ncurses libssh2`
+Slackware 15.0: everything needed is in a full installation.
 
-`make NO_SFTP=1` builds an FTP-only binary with no libssh2 dependency.
+`make` builds both programs. `make ketch-tui` builds only the terminal version
+and doesn't need GTK, and `make ketch` doesn't need ncurses. `make NO_SFTP=1`
+builds FTP-only programs with no libssh2 dependency. GNU make is required
+(`gmake` on the BSDs).
 
 Packaging files for Debian and Ubuntu, Fedora, Arch Linux and Slackware are
 included; see [packaging/README.md](packaging/README.md).
@@ -26,6 +37,7 @@ To get Ketch in your applications menu with its icon, install it:
     sudo make install          # system-wide, in /usr/local
     make install PREFIX=~/.local   # or just for you
 
+`make install-gui` and `make install-tui` install just one of the two.
 `make uninstall` (with the same `PREFIX`) removes it. On X11 the icon built into
 the program always shows. On Wayland the desktop can only find it through the
 installed `ketch.desktop` file, so a Ketch that isn't installed has no icon
@@ -38,6 +50,37 @@ the top bar and press Connect, or Enter in any of its text fields. Enter only
 connects; to disconnect, use the button. Typing `sftp://host` or `ftp://host`
 also picks the protocol and its default port.
 An empty FTP username logs in as `anonymous`.
+
+## The terminal version
+
+    ketch-tui                      # start without connecting
+    ketch-tui sftp://user@host     # connect to an address (sftp:// is the default)
+    ketch-tui ftp://user@host:2121
+    ketch-tui "My server"          # connect to a saved host by its name
+
+The screen has the same parts as the window: the log at the top, local files on
+the left, remote files on the right and the queue at the bottom. Press F1 or `?`
+for the full list of keys. The main ones:
+
+| Key | Does |
+|---|---|
+| Tab, Left, Right | move between the local panel, the remote panel and the queue |
+| Enter, Backspace | open a folder, go up one |
+| Space or Insert | mark a file or folder (`*` marks everything) |
+| F5 or `c` | copy the marked items, or the one under the cursor, to the folder shown in the other panel |
+| F8, `d` or Delete | delete (asks first); in the queue, remove or stop an item |
+| F2 or `o` | connect by typing an address |
+| F3 or `h` | saved hosts: connect, add, edit and delete |
+| F9 or `x` | disconnect |
+| `p`, `R`, `C` | pause or resume the queue, retry failed items, clear finished ones |
+| `g` | go to a folder by typing its path |
+| F10 or `q` | quit (asks first if transfers are still running) |
+
+Every function key also has a letter, since some terminals don't pass function
+keys on. Both versions share saved hosts and trusted host keys,
+and log in, prompt for passwords and handle transfers in the same way, so
+everything below applies to both. Where the window drags and drops, the terminal
+version marks and copies; there's no drag-and-drop from a file manager.
 
 ## Saved connections
 
@@ -129,8 +172,12 @@ after you reconnect.
 
 ## Layout
 
-    src/main.c     window, panels, queue, drag and drop, worker threads
-    src/connections.c  connection manager
+    src/main.c     ketch: window, panels, queue, drag and drop
+    src/connections.c  ketch: connection manager dialog
+    src/tui.c      ketch-tui: the whole terminal interface
+    src/engine.c   shared: connecting, listings, transfers, deletes, and the
+                   worker threads that run them
+    src/hosts.c    shared: saved hosts (connections.ini) and their checks
     src/ftp.c      FTP client
     src/sftp.c     SFTP via libssh2, host key pinning
     src/session.c  shared networking helpers
@@ -141,7 +188,9 @@ after you reconnect.
                    and key login tests, and an X11 input helper
 
 Each connection uses two sessions with their own threads, one for browsing and
-one for transfers, so the interface stays usable during a transfer.
+one for transfers, so the interface stays usable during a transfer. The engine
+reports to whichever interface is running through a small set of callbacks in
+`src/engine.h`.
 
 ## Protocol tests
 
